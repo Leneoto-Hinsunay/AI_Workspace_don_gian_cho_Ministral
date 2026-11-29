@@ -1,7 +1,6 @@
-"""Local agent runtime for Ministral.
+"""Môi trường thực thi tác nhân (agent runtime) cục bộ dành cho Ministral.
 
-This package intentionally has no model or Weaviate dependency. The model is
-provided through an adapter callable, and persistent state is stored in SQLite.
+được thiết kế không phụ thuộc vào bất kỳ mô hình hay Weaviate nào. Mô hình AI có thể gọi (callable). Môi trường đóng vai trò là bộ chuyển đổi (adapter), còn trạng thái lâu dài được lưu trữ trong SQLite.
 """
 
 from .agent import Agent, AgentConfig
