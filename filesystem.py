@@ -1,0 +1,91 @@
+"""Filesystem operations constrained to one project directory."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+import os
+
+
+class ProjectPathError(ValueError):
+    pass
+
+
+class ProjectFilesystem:
+    """A project-rooted filesystem API.
+
+    This is an application-level guard, not the security boundary itself.
+    Bubblewrap must still mount only the selected project read-write.
+    """
+
+    def __init__(self, project_root: str | Path, max_read_bytes: int = 2_000_000):
+        self.root = Path(project_root).expanduser().resolve(strict=True)
+        if not self.root.is_dir():
+            raise NotADirectoryError(self.root)
+        self.max_read_bytes = max_read_bytes
+
+    def resolve(self, relative_path: str | Path = ".") -> Path:
+        raw = Path(relative_path)
+        if raw.is_absolute():
+            raise ProjectPathError("Absolute paths are not allowed")
+        if any(part == ".." for part in raw.parts):
+            raise ProjectPathError("Parent-directory traversal is not allowed")
+        candidate = (self.root / raw).resolve(strict=False)
+        try:
+            candidate.relative_to(self.root)
+        except ValueError as exc:
+            raise ProjectPathError("Path escapes the project directory") from exc
+        return candidate
+
+    def read_text(self, path: str, encoding: str = "utf-8") -> str:
+        target = self.resolve(path)
+        if not target.is_file():
+            raise FileNotFoundError(path)
+        size = target.stat().st_size
+        if size > self.max_read_bytes:
+            raise ProjectPathError(
+                f"File is {size} bytes; limit is {self.max_read_bytes}"
+            )
+        return target.read_text(encoding=encoding)
+
+    def write_text(
+        self, path: str, content: str, encoding: str = "utf-8"
+    ) -> dict[str, Any]:
+        target = self.resolve(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # Re-resolve after creating parents to reject symlink escapes.
+        target = self.resolve(path)
+        if target.exists() and target.is_dir():
+            raise IsADirectoryError(path)
+        temporary = target.with_name(target.name + ".agent-tmp")
+        temporary.write_text(content, encoding=encoding)
+        os.replace(temporary, target)
+        return {"path": path, "bytes_written": len(content.encode(encoding))}
+
+    def list_dir(self, path: str = ".") -> list[dict[str, Any]]:
+        target = self.resolve(path)
+        if not target.is_dir():
+            raise NotADirectoryError(path)
+        entries = []
+        for item in sorted(target.iterdir(), key=lambda p: p.name.casefold()):
+            # Resolve symlinks and omit links that escape the project.
+            try:
+                self.resolve(str(item.relative_to(self.root)))
+                safe = True
+            except ProjectPathError:
+                safe = False
+            entries.append({
+                "name": item.name,
+                "type": "directory" if item.is_dir() else "file",
+                "is_symlink": item.is_symlink(),
+                "accessible_within_project": safe,
+            })
+        return entries
+
+    def exists(self, path: str) -> bool:
+        return self.resolve(path).exists()
+
+    def mkdir(self, path: str) -> str:
+        target = self.resolve(path)
+        target.mkdir(parents=True, exist_ok=True)
+        return str(target.relative_to(self.root))
