@@ -1,7 +1,7 @@
-"""Bubblewrap command execution.
+"""Thực thi lệnh thông qua Bubblewrap.
 
-Commands are passed as argument arrays. No host-shell fallback is provided.
-The runner exposes only the project at /workspace as writable storage.
+Các lệnh được truyền dưới dạng mảng đối số. Không có cơ chế dự phòng sử dụng shell của máy chủ (host-shell).
+Trình thực thi chỉ cho phép ghi dữ liệu vào thư mục làm việc tại đường dẫn `/workspace`.
 """
 
 from __future__ import annotations
