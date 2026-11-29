@@ -1,4 +1,4 @@
-"""Validates and dispatches the small set of tools exposed to the model."""
+"""Xác thực và điều phối tập hợp nhỏ các công cụ được cung cấp cho mô hình."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ class ToolDispatcher:
         self.command_runner = command_runner
 
     def tool_schemas(self) -> list[dict[str, Any]]:
-        """Neutral tool descriptions; adapt these to the model's tool format."""
+        """Các mô tả công cụ mang tính trung lập; hãy điều chỉnh chúng cho phù hợp với định dạng công cụ của mô hình AI."""
         return [
             {
                 "name": "fs.list_dir",
