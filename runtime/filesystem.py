@@ -1,4 +1,4 @@
-"""Filesystem operations constrained to one project directory."""
+"""Các thao tác trên hệ thống tệp tin được giới hạn trong một thư mục dự án duy nhất."""
 
 from __future__ import annotations
 
@@ -12,10 +12,9 @@ class ProjectPathError(ValueError):
 
 
 class ProjectFilesystem:
-    """A project-rooted filesystem API.
-
-    This is an application-level guard, not the security boundary itself.
-    Bubblewrap must still mount only the selected project read-write.
+    """Một API hệ thống tệp cho workspce của AI.
+    Đây là cơ chế kiểm soát ở cấp ứng dụng, không phải là ranh giới bảo mật thực thụ. 
+    Bubblewrap vẫn phải đảm bảo chỉ mount workspace được chọn ở chế độ đọc-ghi.
     """
 
     def __init__(self, project_root: str | Path, max_read_bytes: int = 2_000_000):
