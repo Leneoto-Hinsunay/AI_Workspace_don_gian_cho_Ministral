@@ -1,4 +1,4 @@
-"""SQLite-backed persistent sessions and checkpoints."""
+"""Các phiên làm việc và checkpoints được lưu vào SQLite."""
 
 from __future__ import annotations
 
