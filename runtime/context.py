@@ -1,4 +1,4 @@
-"""Conversation and task context structures."""
+"""Các cấu trúc ngữ cảnh hội thoại và tác vụ."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ def utc_now() -> str:
 
 @dataclass
 class ConversationContext:
-    """Mutable context for one persistent agent session."""
+    """Ngữ cảnh có thể thay đổi trong một phiên làm việc của agent."""
 
     session_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     task_id: str = field(default_factory=lambda: str(uuid.uuid4()))
