@@ -1,0 +1,37 @@
+[bubblewrap]
+executable = "bwrap"
+
+[filesystem]
+# These host paths are visible inside the sandbox, read-only.
+# The project directory is mounted separately at /workspace with write access.
+read_only_system_paths = ["/usr", "/etc"]
+workspace_path = "/workspace"
+
+# Project-relative paths that stay READ-ONLY inside the sandbox even though the rest of
+# the project is writable. Prevents a command from rewriting launch.py, this profile,
+# the config or the saved state. Missing paths are skipped.
+protected_paths = ["launch.py", "config", "runtime", "sandbox", "state", ".venv", ".git"]
+
+# Bubblewrap creates a minimal private /dev. This is NOT a bind mount of host /dev.
+private_dev = true
+private_proc = true
+private_tmp = true
+
+[isolation]
+network = true
+pid = true
+ipc = true
+uts = true
+new_session = true
+die_with_parent = true
+
+[execution]
+timeout_seconds = 120
+max_output_chars = 20000
+
+[execution.environment]
+PATH = "/usr/bin"
+HOME = "/workspace"
+TMPDIR = "/tmp"
+XDG_CACHE_HOME = "/tmp/.cache"
+LANG = "C.UTF-8"
