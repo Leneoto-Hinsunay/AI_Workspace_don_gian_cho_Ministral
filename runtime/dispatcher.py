@@ -33,7 +33,7 @@ class ToolDispatcher:
         self.command_runner = command_runner
 
     def tool_schemas(self) -> list[dict[str, Any]]:
-        """Trả về lược đồ hàm tương thích với OpenAI mà mẫu (template) đó sử dụng."""
+        """Trả về lược đồ hàm tương thích mà mẫu đó sử dụng."""
         tools = [
             {"type": "function", "function": {
                 "name": "fs_list_dir",
