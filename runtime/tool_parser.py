@@ -1,4 +1,4 @@
-"""Parser for Ministral's text-serialized function-call markers."""
+"""Bộ phân tích các ký hiệu đánh dấu lệnh gọi hàm được biểu diễn dưới dạng văn bản của Ministral"""
 
 from __future__ import annotations
 
@@ -11,10 +11,9 @@ ARGS_MARKER = "[ARGS]"
 
 
 def parse_ministral_tool_calls(raw_text: str) -> tuple[str, list[dict[str, Any]]]:
-    """Return visible assistant text and parsed calls from model output.
-
-    Expected call form: ``[TOOL_CALLS]tool.name[ARGS]{"key":"value"}``.
-    Multiple calls may be concatenated without separators.
+    """Trả về văn bản AI hiển thị và các lệnh gọi đã được phân tích cú pháp từ đầu ra của mô hình.
+    Dạng lệnh gọi dự kiến: ``[TOOL_CALLS]tool.name[ARGS]{"key":"value"}``.
+    Nhiều lệnh gọi có thể được nối với nhau mà không cần dấu phân cách.
     """
     first = raw_text.find(TOOL_CALL_MARKER)
     if first < 0:
