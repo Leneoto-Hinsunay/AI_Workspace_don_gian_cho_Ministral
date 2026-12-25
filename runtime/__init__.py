@@ -1,8 +1,7 @@
 """Môi trường thực thi tác nhân (agent runtime) cục bộ dành cho Ministral.
-
-được thiết kế không phụ thuộc vào bất kỳ mô hình hay Weaviate nào. Mô hình AI có thể gọi (callable). Môi trường đóng vai trò là bộ chuyển đổi (adapter), còn trạng thái lâu dài được lưu trữ trong SQLite.
+Gói này được thiết kế cố không phụ thuộc vào bất kỳ mô hình hay Weaviate nào. 
+Mô hình được cung cấp thông qua một đối tượng có thể gọi (callable) đóng vai trò là bộ chuyển đổi (adapter), còn dữ liệu lâu dài được lưu bằng SQLite.
 """
-
 from .agent import Agent, AgentConfig
 from .checkpoint import CheckpointStore
 from .command_runner import BubblewrapCommandRunner, CommandResult
