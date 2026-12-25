@@ -63,12 +63,12 @@ class ProjectFilesystem:
     ) -> dict[str, Any]:
         target = self.resolve(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        # Re-resolve after creating parents to reject symlink escapes.
+        # Thực hiện phân giải lại sau khi tạo các thư mục cha để ngăn chặn việc thoát khỏi phạm vi thông qua liên kết tượng trưng (symlink).
         target = self.resolve(path)
         if target.exists() and target.is_dir():
             raise IsADirectoryError(path)
-        # Use an unpredictable, exclusively-created temporary file. A fixed
-        # ``.agent-tmp`` name could be pre-created as a symlink by project data.
+        # Hãy sử dụng một tệp tạm thời được tạo riêng với tên gọi không thể đoán trước. 
+        # Nếu dùng một tên cố định như ``.agent-tmp``, tệp này có thể bị tạo trước dưới dạng liên kết tượng trưng (symlink) bởi dữ liệu dự án.
         fd, temporary_name = tempfile.mkstemp(
             prefix=f".{target.name}.", suffix=".agent-tmp", dir=target.parent
         )
@@ -78,7 +78,7 @@ class ProjectFilesystem:
                 stream.write(content)
                 stream.flush()
                 os.fsync(stream.fileno())
-            # Re-check the destination immediately before replacing it.
+            # Kiểm tra lại đích đến ngay trước khi thay thế nó.
             checked_target = self.resolve(path)
             if checked_target != target:
                 raise ProjectPathError("Target changed while preparing the write")
@@ -99,7 +99,7 @@ class ProjectFilesystem:
             raise NotADirectoryError(path)
         entries = []
         for item in sorted(target.iterdir(), key=lambda p: p.name.casefold()):
-            # Resolve symlinks and omit links that escape the project.
+            # Giải quyết các liên kết tượng trưng (symlink) và loại bỏ những liên kết trỏ ra ngoài phạm vi dự án.
             try:
                 self.resolve(str(item.relative_to(self.root)))
                 safe = True
