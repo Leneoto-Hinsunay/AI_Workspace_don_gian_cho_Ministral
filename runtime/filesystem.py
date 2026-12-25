@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 import os
+import tempfile
 
 
 class ProjectPathError(ValueError):
@@ -12,15 +13,25 @@ class ProjectPathError(ValueError):
 
 
 class ProjectFilesystem:
-    """Một API hệ thống tệp cho workspce của AI.
+    """Một API hệ thống tệp dựa trên dự án. 
     Đây là cơ chế kiểm soát ở cấp ứng dụng, không phải là ranh giới bảo mật thực thụ. 
-    Bubblewrap vẫn phải đảm bảo chỉ mount workspace được chọn ở chế độ đọc-ghi.
+    Bubblewrap vẫn phải đảm bảo chỉ gắn (mount) dự án được chọn ở chế độ đọc-ghi.
     """
 
     def __init__(self, project_root: str | Path, max_read_bytes: int = 2_000_000):
         self.root = Path(project_root).expanduser().resolve(strict=True)
         if not self.root.is_dir():
             raise NotADirectoryError(self.root)
+        protected_roots = {
+            Path("/"), Path.home().resolve(), Path("/home"), Path("/root"),
+            Path("/etc"), Path("/usr"), Path("/var"), Path("/run"),
+            Path("/boot"), Path("/mnt"), Path("/media"), Path("/dev"),
+            Path("/proc"), Path("/sys"),
+        }
+        if self.root in protected_roots:
+            raise ProjectPathError(
+                "Choose a dedicated project folder, not a system or home root"
+            )
         self.max_read_bytes = max_read_bytes
 
     def resolve(self, relative_path: str | Path = ".") -> Path:
@@ -56,9 +67,30 @@ class ProjectFilesystem:
         target = self.resolve(path)
         if target.exists() and target.is_dir():
             raise IsADirectoryError(path)
-        temporary = target.with_name(target.name + ".agent-tmp")
-        temporary.write_text(content, encoding=encoding)
-        os.replace(temporary, target)
+        # Use an unpredictable, exclusively-created temporary file. A fixed
+        # ``.agent-tmp`` name could be pre-created as a symlink by project data.
+        fd, temporary_name = tempfile.mkstemp(
+            prefix=f".{target.name}.", suffix=".agent-tmp", dir=target.parent
+        )
+        temporary = Path(temporary_name)
+        try:
+            with os.fdopen(fd, "w", encoding=encoding, newline="") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            # Re-check the destination immediately before replacing it.
+            checked_target = self.resolve(path)
+            if checked_target != target:
+                raise ProjectPathError("Target changed while preparing the write")
+            if target.exists() and target.is_dir():
+                raise IsADirectoryError(path)
+            os.replace(temporary, target)
+        except Exception:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         return {"path": path, "bytes_written": len(content.encode(encoding))}
 
     def list_dir(self, path: str = ".") -> list[dict[str, Any]]:
