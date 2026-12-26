@@ -1,0 +1,47 @@
+[app]
+title = "Ministral 3 3B — Local AI"
+system_prompt = "SYSTEM_PROMPT.txt"
+
+[model]
+path = "Ministral-3-3B"
+device = "cpu"
+dtype = "bfloat16"
+max_new_tokens = 262144
+temperature = 0.7
+top_p = 0.9
+
+[memory]
+enabled = true
+
+http_host = "127.0.0.1"
+http_port = 8443
+http_secure = true
+
+grpc_host = "127.0.0.1"
+grpc_port = 50051
+grpc_secure = true
+
+ca_cert = "weaviate/localhost.crt"
+
+timeout_seconds = 30
+collection = "Memory"
+limit = 5
+
+[state]
+directory = "state"
+
+[ui]
+geometry = "1000x700"
+background = "#1e1e1e"
+chat_background = "#252526"
+input_background = "#333333"
+foreground = "#eeeeee"
+user_color = "#8ab4f8"
+assistant_color = "#a8d08d"
+muted_color = "#aaaaaa"
+button_background = "#3a3a3a"
+
+[workspace]
+# Default isolated project directory. You can select another folder in the UI.
+default = "workspace"
+max_steps_per_turn = 8
