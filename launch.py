@@ -32,6 +32,13 @@ from weaviate.classes.config import Property, DataType
 from weaviate.classes.init import AdditionalConfig, Timeout
 from transformers import Mistral3ForConditionalGeneration, MistralCommonBackend
 
+from runtime import Agent, AgentConfig, CheckpointStore, ConversationContext
+from runtime.dispatcher import ToolDispatcher
+from runtime.filesystem import ProjectFilesystem
+from runtime.command_runner import BubblewrapCommandRunner
+from runtime.tool_parser import parse_ministral_tool_calls
+from sandbox.runner import SandboxConfig, SandboxError
+
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = PROJECT_ROOT / "config" / "agent.toml"
@@ -44,23 +51,6 @@ def load_config() -> dict:
         return tomllib.load(stream)
 
 
-def resolve_path(value: str) -> Path:
-    """Giải đường dẫn trong config.
-
-    Hỗ trợ đường dẫn tuyệt đối, ~ và $BIEN. Đường dẫn tương đối được thử theo thứ tự:
-    thư mục project, rồi thư mục CHA của project. Nhờ vậy model/weaviate đã bỏ ra
-    ngoài project (ví dụ ../Ministral-3-3B) vẫn tìm thấy mà không cần sửa config.
-    """
-    expanded = Path(os.path.expandvars(os.path.expanduser(str(value))))
-    if expanded.is_absolute():
-        return expanded.resolve()
-    candidates = [PROJECT_ROOT / expanded, PROJECT_ROOT.parent / expanded]
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate.resolve()
-    return candidates[0].resolve()
-
-
 CONFIG = load_config()
 APP = CONFIG.get("app", {})
 MODEL_CFG = CONFIG.get("model", {})
@@ -68,26 +58,13 @@ MEMORY_CFG = CONFIG.get("memory", {})
 STATE_CFG = CONFIG.get("state", {})
 UI_CFG = CONFIG.get("ui", {})
 
-MODEL_PATH = resolve_path(MODEL_CFG.get("path", "Ministral-3-3B"))
+MODEL_PATH = (PROJECT_ROOT / MODEL_CFG.get("path", "Ministral-3-3B")).resolve()
 STATE_DIR = (PROJECT_ROOT / STATE_CFG.get("directory", "state")).resolve()
-MAX_CHECKPOINTS = int(STATE_CFG.get("max_checkpoints", 50))  # 0 = không giới hạn
-
-
-def locate_system_prompt() -> Path:
-    configured = APP.get("system_prompt")
-    if not configured:
-        return MODEL_PATH / "SYSTEM_PROMPT.txt"
-    path = resolve_path(configured)
-    if not path.is_file():
-        # Model đã được chuyển đi chỗ khác: tìm file cùng tên ngay trong thư mục model.
-        alternative = MODEL_PATH / Path(str(configured)).name
-        if alternative.is_file():
-            return alternative
-    return path
-
-
-SYSTEM_PROMPT_PATH = locate_system_prompt()
-IMAGE_ONLY_TEXT = "(Đã gửi ảnh)"
+SYSTEM_PROMPT_PATH = (PROJECT_ROOT / APP.get("system_prompt", "SYSTEM_PROMPT.txt")).resolve()
+CHAT_TEMPLATE_PATH = PROJECT_ROOT / "chat_template.jinja"
+SANDBOX_CONFIG_PATH = PROJECT_ROOT / "sandbox" / "profile.toml"
+WORKSPACE_CFG = CONFIG.get("workspace", {})
+DEFAULT_WORKSPACE = (PROJECT_ROOT / WORKSPACE_CFG.get("default", "workspace")).resolve()
 MAX_NEW_TOKENS = int(MODEL_CFG.get("max_new_tokens", 512))
 TEMPERATURE = float(MODEL_CFG.get("temperature", 0.7))
 TOP_P = float(MODEL_CFG.get("top_p", 0.9))
@@ -136,19 +113,12 @@ def read_json(path: Path, fallback: dict | None = None) -> dict:
         return {} if fallback is None else fallback
 
 
-def image_to_data_uri(path: str) -> str:
-    mime_type, _ = mimetypes.guess_type(path)
-    if not mime_type or not mime_type.startswith("image/"):
-        raise ValueError("Không xác định được định dạng ảnh.")
-    with open(path, "rb") as stream:
-        encoded = base64.b64encode(stream.read()).decode("ascii")
-    return f"data:{mime_type};base64,{encoded}"
-
-
 def write_agent_state(session_id: str) -> None:
+    workspace_path = globals().get("selected_workspace", DEFAULT_WORKSPACE)
     atomic_write_json(AGENT_STATE_PATH, {
-        "version": 1,
+        "version": 2,
         "active_session": session_id,
+        "workspace": str(workspace_path),
         "updated_at": utc_now(),
     })
 
@@ -210,40 +180,25 @@ def load_history(session_id: str) -> list[dict]:
                 continue
 
             parts = [{"type": "text", "text": content}]
-            image_path = item.get("image_path")
-            if role == "user" and image_path:
-                try:
-                    image_file = Path(str(image_path))
-                    if image_file.is_file():
-                        parts.append({
-                            "type": "image_url",
-                            "image_url": {"url": image_to_data_uri(str(image_file))},
-                        })
-                except (OSError, ValueError) as exc:
-                    print(f"[State] Không khôi phục được ảnh {image_path}: {exc}")
+            # New sessions store a list of attachments; image_path remains
+            # supported so older session histories continue to load.
+            attachments = item.get("attachments") or []
+            legacy_image = item.get("image_path")
+            if legacy_image and legacy_image not in attachments:
+                attachments.append(legacy_image)
+            if role == "user":
+                for attachment in attachments:
+                    try:
+                        path = Path(str(attachment))
+                        if path.is_file():
+                            parts.extend(attachment_to_model_parts(path))
+                    except (OSError, ValueError) as exc:
+                        print(f"[State] Không khôi phục được tệp {attachment}: {exc}")
             history.append({"role": role, "content": parts})
-    return drop_unanswered_turns(history)
+    return history
 
 
-def drop_unanswered_turns(history: list[dict]) -> list[dict]:
-    """Giữ lịch sử xen kẽ user/assistant.
-
-    Một lượt user chưa có câu trả lời (model lỗi, hoặc tắt app giữa chừng) sẽ tạo ra
-    hai tin user liền nhau ở lượt sau. Lượt user lặp liền kề chỉ giữ bản mới nhất,
-    lượt user cuối cùng chưa được trả lời thì bỏ.
-    """
-    cleaned: list[dict] = []
-    for item in history:
-        if cleaned and item["role"] == "user" and cleaned[-1]["role"] == "user":
-            cleaned[-1] = item
-        else:
-            cleaned.append(item)
-    if cleaned and cleaned[-1]["role"] == "user":
-        cleaned.pop()
-    return cleaned
-
-
-def persist_message(role: str, content: str, image_path: str | None = None) -> None:
+def persist_message(role: str, content: str, attachments: list[str] | None = None) -> None:
     if role not in ("user", "assistant"):
         raise ValueError(f"Vai trò không hợp lệ: {role}")
 
@@ -251,7 +206,7 @@ def persist_message(role: str, content: str, image_path: str | None = None) -> N
     record = {
         "role": role,
         "content": content,
-        "image_path": image_path,
+        "attachments": attachments or [],
         "created_at": stamp,
     }
     MESSAGES_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -266,49 +221,26 @@ def persist_message(role: str, content: str, image_path: str | None = None) -> N
     atomic_write_json(SESSION_DIR / "session.json", metadata)
 
 
-def _checkpoint_files(checkpoint_dir: Path) -> list[Path]:
-    numbered = []
-    for path in checkpoint_dir.glob("checkpoint_*.json"):
-        match = re.fullmatch(r"checkpoint_(\d+)", path.stem)
-        if match:
-            numbered.append((int(match.group(1)), path))
-    return [path for _, path in sorted(numbered)]
-
-
-def _strip_images(content):
-    """Ảnh được lưu dưới dạng data URI base64; không chép vào từng checkpoint."""
-    if not isinstance(content, list):
-        return content
-    return [
-        {"type": "text", "text": "[ảnh đã lược khỏi checkpoint]"}
-        if isinstance(part, dict) and part.get("type") == "image_url" else part
-        for part in content
-    ]
-
-
 def create_checkpoint(label: str = "Tự động lưu") -> Path:
     checkpoint_dir = SESSION_DIR / "checkpoints"
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
-    existing = _checkpoint_files(checkpoint_dir)
-    last_number = int(existing[-1].stem.split("_")[1]) if existing else 0
-    checkpoint_path = checkpoint_dir / f"checkpoint_{last_number + 1:04d}.json"
+    existing = sorted(checkpoint_dir.glob("checkpoint_*.json"))
+    checkpoint_number = len(existing) + 1
+    checkpoint_path = checkpoint_dir / f"checkpoint_{checkpoint_number:04d}.json"
     snapshot = {
         "version": 1,
         "session_id": SESSION_ID,
         "label": label,
         "created_at": utc_now(),
         "messages": [
-            {"role": item.get("role"), "content": _strip_images(item.get("content", []))}
+            {
+                "role": item.get("role"),
+                "content": item.get("content", []),
+            }
             for item in conversation
         ],
     }
     atomic_write_json(checkpoint_path, snapshot)
-    if MAX_CHECKPOINTS > 0:
-        for stale in _checkpoint_files(checkpoint_dir)[:-MAX_CHECKPOINTS]:
-            try:
-                stale.unlink()
-            except OSError as exc:
-                print(f"[State] Không xoá được checkpoint cũ {stale}: {exc}")
     return checkpoint_path
 
 
@@ -326,15 +258,10 @@ def connect_memory():
         return
     try:
         cert_value = MEMORY_CFG.get("ca_cert", "")
-        if cert_value:
-            cert_path = resolve_path(cert_value)
-            if cert_path.is_file():
-                os.environ["SSL_CERT_FILE"] = str(cert_path)
-                os.environ["GRPC_DEFAULT_SSL_ROOTS_FILE_PATH"] = str(cert_path)
-            else:
-                print(f"[Memory] Không thấy CA cert: {cert_path} "
-                      "(sửa [memory].ca_cert trong config/agent.toml). "
-                      "Kết nối TLS có thể thất bại.")
+        cert_path = (PROJECT_ROOT / cert_value).resolve() if cert_value else None
+        if cert_path and cert_path.is_file():
+            os.environ["SSL_CERT_FILE"] = str(cert_path)
+            os.environ["GRPC_DEFAULT_SSL_ROOTS_FILE_PATH"] = str(cert_path)
 
         memory_client = weaviate.connect_to_custom(
             http_host=str(MEMORY_CFG.get("http_host", "127.0.0.1")),
@@ -369,11 +296,6 @@ def connect_memory():
             memory_collection = memory_client.collections.get(collection_name)
         print("[Memory] Đã kết nối Weaviate qua TLS.")
     except Exception as exc:
-        if memory_client is not None:
-            try:
-                memory_client.close()
-            except Exception:
-                pass
         memory_client = None
         memory_collection = None
         print(f"[Memory] Không khả dụng: {type(exc).__name__}: {exc}")
@@ -419,7 +341,6 @@ def save_memory(content: str, memory_type: str = "conversation") -> None:
 
 def read_system_prompt() -> str:
     if not SYSTEM_PROMPT_PATH.is_file():
-        print(f"[Prompt] Không thấy system prompt: {SYSTEM_PROMPT_PATH} - chạy không có system prompt.")
         return ""
     return SYSTEM_PROMPT_PATH.read_text(encoding="utf-8").strip()
 
@@ -435,91 +356,175 @@ if not MODEL_PATH.is_dir():
     )
 
 tokenizer = MistralCommonBackend.from_pretrained(str(MODEL_PATH))
+# The project template explicitly defines the tool-call format used by Agent.
+if CHAT_TEMPLATE_PATH.is_file():
+    tokenizer.chat_template = CHAT_TEMPLATE_PATH.read_text(encoding="utf-8")
 model = Mistral3ForConditionalGeneration.from_pretrained(
     str(MODEL_PATH),
     device_map=DEVICE,
-    dtype=DTYPE,
+    torch_dtype=DTYPE,
 )
 model.eval()
 print("[Model] Đã nạp model.")
 
 connect_memory()
-conversation = load_history(SESSION_ID)
 system_prompt = read_system_prompt()
 
 
-def generate_answer(user_text: str, image_path: str | None) -> str:
-    # A system message, when configured, is always the first message.
-    model_messages = []
-    if system_prompt:
-        model_messages.append({
-            "role": "system",
-            "content": [{"type": "text", "text": system_prompt}],
-        })
-    # send_message() has already appended the current user turn to the in-memory
-    # history. Exclude that final turn here because it is rebuilt below with
-    # retrieved memory attached; otherwise the prompt would contain it twice.
-    prior_messages = conversation[:-1] if conversation and conversation[-1].get("role") == "user" else conversation
-    model_messages.extend(prior_messages)
+def image_to_data_uri(path: str) -> str:
+    mime_type, _ = mimetypes.guess_type(path)
+    if not mime_type or not mime_type.startswith("image/"):
+        raise ValueError("Không xác định được định dạng ảnh.")
+    with open(path, "rb") as stream:
+        encoded = base64.b64encode(stream.read()).decode("ascii")
+    return f"data:{mime_type};base64,{encoded}"
 
-    # Retrieved memory is attached to this user turn. Never inject a new
-    # system-role message after assistant messages in the existing history.
-    memory_items = search_memory(user_text) if user_text != IMAGE_ONLY_TEXT else []
-    user_content = []
-    if memory_items:
-        memory_text = "\n".join(f"- {item['content']}" for item in memory_items)
-        user_content.append({
-            "type": "text",
-            "text": "[Thông tin bộ nhớ liên quan]\n" + memory_text
-                    + "\n\n[Câu hỏi hiện tại]\n",
-        })
-    user_content.append({"type": "text", "text": user_text})
-    if image_path:
-        user_content.append({
+
+def attachment_to_model_parts(path: Path) -> list[dict]:
+    """Convert an attachment to model-readable content when possible.
+
+    Images are passed through the model's vision input. UTF-8 text files are
+    embedded with a size limit. Other/binary formats remain selectable and
+    are represented by filename, MIME type and size instead of being decoded
+    as if they were text.
+    """
+    if not path.is_file():
+        return []
+    mime_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    size = path.stat().st_size
+    if mime_type.startswith("image/"):
+        return [{
             "type": "image_url",
-            "image_url": {"url": image_to_data_uri(image_path)},
-        })
-    model_messages.append({"role": "user", "content": user_content})
+            "image_url": {"url": image_to_data_uri(str(path))},
+        }]
 
-    batch = tokenizer.apply_chat_template(
-        model_messages,
-        return_tensors="pt",
-        return_dict=True,
+    max_text_bytes = 1_000_000
+    if size <= max_text_bytes and (mime_type.startswith("text/") or path.suffix.lower() in {
+        ".txt", ".md", ".rst", ".py", ".c", ".h", ".cpp", ".hpp", ".cc",
+        ".js", ".ts", ".jsx", ".tsx", ".html", ".css", ".json", ".toml",
+        ".yaml", ".yml", ".xml", ".csv", ".ini", ".cfg", ".sh", ".bash",
+        ".rs", ".java", ".go", ".sql", ".cmake", ".log", ".diff", ".patch",
+    }):
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+            return [{"type": "text", "text": (
+                f"\n\n[Tệp đính kèm: {path.name}]\n{text}\n[Hết tệp]"
+            )}]
+        except UnicodeDecodeError:
+            pass
+
+    return [{"type": "text", "text": (
+        f"\n\n[Tệp đính kèm: {path.name}; định dạng: {mime_type}; "
+        f"kích thước: {size} byte. Nội dung nhị phân/định dạng này chưa được "
+        "trích xuất tự động trong phiên bản hiện tại.]"
+    )}]
+
+
+# Load history only after attachment conversion helpers are defined.
+conversation = load_history(SESSION_ID)
+
+# Workspace is deliberately separate from the application source by default.
+DEFAULT_WORKSPACE.mkdir(parents=True, exist_ok=True)
+_workspace_state = read_json(AGENT_STATE_PATH).get("workspace")
+try:
+    selected_workspace = Path(_workspace_state).expanduser().resolve(strict=True) if _workspace_state else DEFAULT_WORKSPACE
+    if not selected_workspace.is_dir():
+        selected_workspace = DEFAULT_WORKSPACE
+except (OSError, TypeError, ValueError):
+    selected_workspace = DEFAULT_WORKSPACE
+checkpoint_store = CheckpointStore(STATE_DIR / "agent-runtime.db")
+# Bind runtime checkpoints to the visible desktop session so unfinished agent
+# turns can be recovered after an application restart.
+agent_context = checkpoint_store.load_session(SESSION_ID) or ConversationContext(
+    session_id=SESSION_ID,
+    messages=[
+        *([{"role": "system", "content": system_prompt}] if system_prompt else []),
+        *conversation,
+    ],
+)
+
+
+def _build_agent(workspace_path: Path) -> Agent:
+    """Create a workspace-scoped agent; command execution requires Bubblewrap."""
+    filesystem = ProjectFilesystem(workspace_path)
+    command_runner = None
+    try:
+        sandbox_config = SandboxConfig.from_toml(SANDBOX_CONFIG_PATH)
+        command_runner = BubblewrapCommandRunner(
+            workspace_path,
+            config=sandbox_config,
+        )
+        print(f"[Workspace] Bubblewrap khả dụng: {workspace_path}")
+    except (OSError, SandboxError, ValueError) as exc:
+        print(f"[Workspace] Không có Bubblewrap; chỉ bật thao tác tệp: {exc}")
+    dispatcher = ToolDispatcher(filesystem, command_runner)
+    return Agent(
+        model_callable=_model_tool_adapter,
+        dispatcher=dispatcher,
+        checkpoint_store=checkpoint_store,
+        config=AgentConfig(
+            max_steps_per_turn=int(WORKSPACE_CFG.get("max_steps_per_turn", 8)),
+            checkpoint_each_step=True,
+            system_prompt=(system_prompt or AgentConfig().system_prompt),
+        ),
     )
+
+
+
+def _model_tool_adapter(messages: list[dict], tools: list[dict]) -> dict:
+    """Run one inference step and translate Ministral's native tool syntax."""
+    template_args = {
+        "return_tensors": "pt",
+        "return_dict": True,
+    }
+    if tools:
+        template_args["tools"] = tools
+    batch = tokenizer.apply_chat_template(messages, **template_args)
     for key in ("input_ids", "attention_mask"):
         if key in batch:
             batch[key] = batch[key].to(DEVICE)
     if "pixel_values" in batch:
-        batch["pixel_values"] = batch["pixel_values"].to(
-            device=DEVICE, dtype=DTYPE
-        )
+        batch["pixel_values"] = batch["pixel_values"].to(device=DEVICE, dtype=DTYPE)
 
-    # Một cặp (H, W) cho MỖI ảnh trong prompt (lịch sử có thể chứa nhiều ảnh).
-    extra_args = {}
-    if "pixel_values" in batch and "image_sizes" not in batch:
-        pixel_values = batch["pixel_values"]
-        if pixel_values.ndim == 3:
-            pixel_values = pixel_values.unsqueeze(0)
-        extra_args["image_sizes"] = [tuple(image.shape[-2:]) for image in pixel_values]
-
-    generation_args = {
-        "max_new_tokens": MAX_NEW_TOKENS,
-        "do_sample": TEMPERATURE > 0,
-    }
+    image_sizes = None
+    if "pixel_values" in batch:
+        image_sizes = [batch["pixel_values"].shape[-2:]]
+    generation_args = {"max_new_tokens": MAX_NEW_TOKENS, "do_sample": TEMPERATURE > 0}
     if TEMPERATURE > 0:
-        generation_args["temperature"] = TEMPERATURE
-        generation_args["top_p"] = TOP_P
-
+        generation_args.update({"temperature": TEMPERATURE, "top_p": TOP_P})
     with torch.inference_mode():
         output = model.generate(
             **batch,
             **generation_args,
-            **extra_args,
+            **({"image_sizes": image_sizes} if image_sizes is not None else {}),
         )[0]
 
     prompt_len = batch["input_ids"].shape[-1]
-    answer = tokenizer.decode(output[prompt_len:], skip_special_tokens=True).strip()
-    return answer or "(Model không tạo ra nội dung.)"
+    generated = output[prompt_len:]
+    raw = tokenizer.decode(generated, skip_special_tokens=False)
+    if "[TOOL_CALLS]" in raw:
+        content, tool_calls = parse_ministral_tool_calls(raw)
+        return {"content": content, "tool_calls": tool_calls}
+    answer = tokenizer.decode(generated, skip_special_tokens=True).strip()
+    return {"content": answer, "tool_calls": []}
+
+
+agent = _build_agent(selected_workspace)
+
+
+def generate_answer(user_text: str, attachment_paths: list[str]) -> str:
+    # The user message is added by Agent exactly once. Attachments and retrieved
+    # memory are included in that same turn, preserving multimodal chat history.
+    user_content = []
+    memory_items = search_memory(user_text)
+    if memory_items:
+        memory_text = "\n".join(f"- {item['content']}" for item in memory_items)
+        user_content.append({"type": "text", "text": "[Thông tin bộ nhớ liên quan]\n" + memory_text + "\n\n[Câu hỏi hiện tại]\n"})
+    user_content.append({"type": "text", "text": user_text or "(Đã gửi tệp đính kèm)"})
+    for attachment_path in attachment_paths:
+        user_content.extend(attachment_to_model_parts(Path(attachment_path)))
+    agent_context.metadata["workspace"] = str(selected_workspace)
+    return agent.run_turn(user_content, agent_context)
 
 
 # ---------------------------------------------------------------------------
@@ -548,6 +553,12 @@ title_label.pack(side="left")
 status_label = tk.Label(header, text="● Ready", font=("Sans", 10),
                         fg=AI_COLOR, bg=BG)
 status_label.pack(side="right")
+workspace_button = tk.Button(
+    header, text=f"Workspace: {selected_workspace.name}",
+    command=lambda: choose_workspace(), bg=BUTTON_BG, fg=FG,
+    activebackground="#4a4a4a", activeforeground=FG, relief="flat", padx=10, pady=4,
+)
+workspace_button.pack(side="right", padx=(0, 12))
 
 chat = ScrolledText(root, wrap="word", font=("Sans", 11), bg=CHAT_BG,
                     fg=FG, insertbackground=FG, relief="flat", padx=15, pady=15)
@@ -558,7 +569,7 @@ chat.tag_configure("assistant", foreground=AI_COLOR, font=("Sans", 11, "bold"))
 chat.tag_configure("normal", foreground=FG, font=("Sans", 11))
 chat.tag_configure("muted", foreground=MUTED, font=("Sans", 9))
 
-selected_image: str | None = None
+selected_files: list[str] = []
 generating = False
 worker_results: queue.Queue = queue.Queue()
 
@@ -575,19 +586,51 @@ def set_status(text: str, color: str = AI_COLOR) -> None:
     status_label.configure(text=f"● {text}", fg=color)
 
 
-def choose_image() -> None:
-    global selected_image
-    path = filedialog.askopenfilename(
-        title="Chọn ảnh",
-        filetypes=[("Ảnh", "*.png *.jpg *.jpeg *.webp *.bmp"), ("Tất cả", "*.*")],
+def choose_workspace() -> None:
+    global selected_workspace, agent
+    if generating:
+        return
+    selected = filedialog.askdirectory(
+        title="Chọn thư mục workspace cho AI",
+        initialdir=str(selected_workspace),
+        mustexist=True,
     )
-    if path:
-        selected_image = path
-        image_label.configure(text=Path(path).name)
+    if not selected:
+        return
+    try:
+        new_root = Path(selected).expanduser().resolve(strict=True)
+        if not new_root.is_dir():
+            raise NotADirectoryError(new_root)
+        # Rebuild the dispatcher so every filesystem and sandbox operation is
+        # rooted at the folder the user explicitly selected.
+        selected_workspace = new_root
+        agent = _build_agent(selected_workspace)
+        agent_context.metadata["workspace"] = str(selected_workspace)
+        write_agent_state(SESSION_ID)
+        workspace_button.configure(text=f"Workspace: {selected_workspace.name}")
+        set_status("Workspace ready")
+    except Exception as exc:
+        messagebox.showerror("Workspace error", f"Không thể mở workspace:\n{exc}")
+
+
+def choose_files() -> None:
+    global selected_files
+    paths = filedialog.askopenfilenames(
+        title="Chọn tệp đính kèm",
+        filetypes=[("Tất cả tệp", "*"), ("Ảnh", "*.png *.jpg *.jpeg *.webp *.bmp *.gif *.tif *.tiff")],
+    )
+    if paths:
+        # Keep the selection order while avoiding duplicate paths.
+        selected_files = list(dict.fromkeys([*selected_files, *paths]))
+        names = [Path(path).name for path in selected_files]
+        display = ", ".join(names)
+        if len(display) > 90:
+            display = f"{len(names)} tệp đã chọn"
+        attachment_label.configure(text=display)
 
 
 def clear_chat() -> None:
-    global conversation, selected_image, SESSION_ID, SESSION_DIR, MESSAGES_PATH
+    global conversation, selected_files, SESSION_ID, SESSION_DIR, MESSAGES_PATH, agent_context
     if generating:
         return
     if not messagebox.askyesno(
@@ -598,8 +641,12 @@ def clear_chat() -> None:
     SESSION_ID, SESSION_DIR = create_session()
     MESSAGES_PATH = SESSION_DIR / "messages.jsonl"
     conversation = []
-    selected_image = None
-    image_label.configure(text="Chưa chọn ảnh")
+    agent_context = ConversationContext(
+        session_id=SESSION_ID,
+        messages=([{"role": "system", "content": system_prompt}] if system_prompt else []),
+    )
+    selected_files = []
+    attachment_label.configure(text="Chưa chọn tệp")
     chat.configure(state="normal")
     chat.delete("1.0", "end")
     chat.configure(state="disabled")
@@ -609,106 +656,82 @@ def clear_chat() -> None:
 def set_controls_enabled(enabled: bool) -> None:
     state = "normal" if enabled else "disabled"
     send_button.configure(state=state)
-    image_button.configure(state=state)
+    attachment_button.configure(state=state)
     clear_button.configure(state=state)
-
-
-def handle_worker_result(kind: str, payload: str, sent_text: str, sent_image: str | None) -> None:
-    global selected_image
-    if kind == "ok":
-        answer = payload
-        conversation.append({
-            "role": "assistant",
-            "content": [{"type": "text", "text": answer}],
-        })
-        persist_message("assistant", answer)
-        if sent_text != IMAGE_ONLY_TEXT:
-            # Ghi memory ở luồng riêng: Weaviate có thể chậm tới timeout_seconds.
-            threading.Thread(
-                target=save_memory,
-                args=(f"User: {sent_text}\nAssistant: {answer}",),
-                daemon=True,
-            ).start()
-        add_chat("Ministral\n", answer, "assistant")
-        if sent_image == selected_image:
-            selected_image = None
-            image_label.configure(text="Chưa chọn ảnh")
-        create_checkpoint()
-        set_status("Ready")
-    else:
-        # Lượt user chưa có câu trả lời: gỡ khỏi bộ nhớ để lượt sau không bị hai tin user liền nhau.
-        if conversation and conversation[-1].get("role") == "user":
-            conversation.pop()
-        add_chat("ERROR\n", str(payload), "assistant")
-        set_status("Error", "#e06c75")
+    workspace_button.configure(state=state)
 
 
 def poll_worker() -> None:
-    global generating
+    global generating, selected_files
     try:
         while True:
-            try:
-                kind, payload, sent_text, sent_image = worker_results.get_nowait()
-            except queue.Empty:
-                break
-            try:
-                handle_worker_result(kind, payload, sent_text, sent_image)
-            except Exception as exc:  # lỗi ghi đĩa, UI...: không được làm kẹt giao diện
-                add_chat("ERROR\n", f"{type(exc).__name__}: {exc}", "assistant")
+            kind, payload, sent_text, sent_files = worker_results.get_nowait()
+            if kind == "ok":
+                answer = payload
+                conversation.append({
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": answer}],
+                })
+                persist_message("assistant", answer)
+                save_memory(f"User: {sent_text}\nAssistant: {answer}")
+                add_chat("Ministral\n", answer, "assistant")
+                if sent_files == selected_files:
+                    selected_files = []
+                    attachment_label.configure(text="Chưa chọn tệp")
+                create_checkpoint()
+                set_status("Ready")
+            else:
+                add_chat("ERROR\n", str(payload), "assistant")
                 set_status("Error", "#e06c75")
-            finally:
-                generating = False
-                set_controls_enabled(True)
-                input_box.focus_set()
-    finally:
-        root.after(120, poll_worker)
+            generating = False
+            set_controls_enabled(True)
+            input_box.focus_set()
+    except queue.Empty:
+        pass
+    root.after(120, poll_worker)
 
 
 def send_message(event=None):
-    global generating
+    global generating, selected_files
     if generating:
         return "break" if event else None
     text_value = input_box.get("1.0", "end").strip()
-    if not text_value and not selected_image:
+    if not text_value and not selected_files:
         return "break" if event else None
 
-    image_path = selected_image
-    stored_text = text_value or IMAGE_ONLY_TEXT
-    user_parts = [{"type": "text", "text": stored_text}]
-    # Mọi bước có thể lỗi (đọc ảnh, ghi đĩa) làm TRƯỚC khi khoá giao diện.
-    try:
-        if image_path:
-            user_parts.append({
-                "type": "image_url",
-                "image_url": {"url": image_to_data_uri(image_path)},
-            })
-        # Lưu lượt user trước khi chạy model để không mất nếu model lỗi.
-        persist_message("user", stored_text, image_path)
-    except (OSError, ValueError) as exc:
-        messagebox.showerror("Không gửi được", f"{type(exc).__name__}: {exc}")
-        return "break" if event else None
-
+    attachment_paths = list(selected_files)
     input_box.delete("1.0", "end")
     generating = True
     set_controls_enabled(False)
     set_status("Thinking...", "#e6c07b")
-    add_chat("You\n", stored_text, "user")
+    attachment_names = [Path(path).name for path in attachment_paths]
+    display_text = text_value or "(Đã gửi tệp đính kèm)"
+    if attachment_names:
+        display_text += "\nTệp: " + ", ".join(attachment_names)
+    add_chat("You\n", display_text, "user")
+
+    # Save the user turn before inference. A failed generation remains recoverable.
+    stored_text = text_value or "(Đã gửi tệp đính kèm)"
+    persist_message("user", stored_text, attachment_paths)
+    user_parts = [{"type": "text", "text": stored_text}]
+    for attachment_path in attachment_paths:
+        user_parts.extend(attachment_to_model_parts(Path(attachment_path)))
     conversation.append({"role": "user", "content": user_parts})
     thread = threading.Thread(
         target=_worker,
-        args=(stored_text, image_path),
+        args=(text_value, attachment_paths),
         daemon=True,
     )
     thread.start()
     return "break" if event else None
 
 
-def _worker(text_value: str, image_path: str | None) -> None:
+def _worker(text_value: str, attachment_paths: list[str]) -> None:
     try:
-        answer = generate_answer(text_value, image_path)
-        worker_results.put(("ok", answer, text_value, image_path))
+        answer = generate_answer(text_value, attachment_paths)
+        worker_results.put(("ok", answer, text_value, attachment_paths))
     except Exception as exc:
-        worker_results.put(("error", f"{type(exc).__name__}: {exc}", text_value, image_path))
+        worker_results.put(("error", f"{type(exc).__name__}: {exc}", text_value, attachment_paths))
 
 
 bottom = tk.Frame(root, bg=BG)
@@ -716,13 +739,13 @@ bottom.pack(fill="x", padx=15, pady=(0, 15))
 image_row = tk.Frame(bottom, bg=BG)
 image_row.pack(fill="x", pady=(0, 5))
 
-image_button = tk.Button(image_row, text="📎 Ảnh", command=choose_image,
-                          bg=BUTTON_BG, fg=FG, activebackground="#4a4a4a",
-                          activeforeground=FG, relief="flat", padx=12, pady=5)
-image_button.pack(side="left")
-image_label = tk.Label(image_row, text="Chưa chọn ảnh", fg=MUTED, bg=BG,
-                       font=("Sans", 9))
-image_label.pack(side="left", padx=10)
+attachment_button = tk.Button(image_row, text="📎 Đính kèm tệp", command=choose_files,
+                                bg=BUTTON_BG, fg=FG, activebackground="#4a4a4a",
+                                activeforeground=FG, relief="flat", padx=12, pady=5)
+attachment_button.pack(side="left")
+attachment_label = tk.Label(image_row, text="Chưa chọn tệp", fg=MUTED, bg=BG,
+                            font=("Sans", 9))
+attachment_label.pack(side="left", padx=10)
 clear_button = tk.Button(image_row, text="Xóa chat", command=clear_chat,
                           bg=BUTTON_BG, fg=FG, activebackground="#4a4a4a",
                           activeforeground=FG, relief="flat", padx=12, pady=5)
@@ -753,21 +776,6 @@ add_chat(
     "Lịch sử chat được lưu cục bộ trong state/sessions/ dưới dạng JSONL.",
     "assistant",
 )
-
-
-def render_history() -> None:
-    for item in conversation:
-        parts = item.get("content", [])
-        text = "\n".join(p.get("text", "") for p in parts if p.get("type") == "text")
-        if any(p.get("type") == "image_url" for p in parts):
-            text += "\n[kèm ảnh]"
-        if item.get("role") == "user":
-            add_chat("You\n", text, "user")
-        else:
-            add_chat("Ministral\n", text, "assistant")
-
-
-render_history()
 input_box.focus_set()
 root.after(120, poll_worker)
 
