@@ -2,12 +2,12 @@
 executable = "bwrap"
 
 [filesystem]
-# These host paths are visible inside the sandbox, read-only.
-# The project directory is mounted separately at /workspace with write access.
+# Các đường dẫn trên máy thật này hiển thị bên trong môi trường cô lập (sandbox) ở chế độ chỉ đọc.
+# Thư mục làm việc được gắn riêng tại /workspace với quyền ghi.
 read_only_system_paths = ["/usr", "/etc"]
 workspace_path = "/workspace"
 
-# Bubblewrap creates a minimal private /dev. This is NOT a bind mount of host /dev.
+# Bubblewrap tạo ra một thư mục /dev riêng tư, tối giản. Đây KHÔNG PHẢI là kiểu gắn kết (bind mount) từ thư mục /dev của hệ thống chủ.
 private_dev = true
 private_proc = true
 private_tmp = true
