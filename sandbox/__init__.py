@@ -1,4 +1,4 @@
-"""Bubblewrap sandbox package for the Ministral agent."""
+"""Gói sandbox Bubblewrap dành cho AI Ministral."""
 
 from .runner import BubblewrapSandbox, SandboxConfig, SandboxError, SandboxResult
 
