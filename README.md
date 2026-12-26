@@ -1,3 +1,13 @@
+Cách thức hoạt động của môi trường làm việc
+
+- Không gian làm việc mặc định là thư mục `workspace/` nằm cùng cấp với tệp `launch.py`.
+- Hãy sử dụng nút **Workspace** trên thanh tiêu đề của ứng dụng để chọn một thư mục dự án khác. Lưu ý không chọn thư mục gốc `/`, thư mục cá nhân của bạn, hay các thư mục gốc hệ thống; chỉ nên chọn một thư mục dự án cụ thể.
+- Thư mục đã chọn sẽ được lưu lại trong tệp `state/agent.json` và tự động khôi phục trong lần khởi chạy tiếp theo.
+- Các công cụ thao tác tệp tin (`fs_list_dir`, `fs_read_text`, `fs_write_text`, `fs_mkdir`) chỉ có thể hoạt động trong phạm vi thư mục đã chọn.
+- Công cụ `command_run` chỉ được cung cấp cho mô hình khi Bubblewrap đã được cài đặt và khả dụng.
+- Các lệnh được thực thi trong môi trường bị cô lập thông qua các namespace (network, PID, IPC và UTS); trong đó, thư mục làm việc đã chọn là phân vùng có quyền ghi, còn các thư mục `/usr` và `/etc` chỉ ở chế độ chỉ đọc.
+- Hệ thống không có cơ chế dự phòng nào cho phép thực thi lệnh trực tiếp trên máy thật.
+
 Quy trình gọi công cụ
 
 1. `launch.py` truyền các định nghĩa hàm dưới dạng lược đồ JSON vào mẫu hội thoại đã được cấu hình.
