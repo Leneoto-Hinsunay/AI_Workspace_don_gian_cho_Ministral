@@ -1,4 +1,4 @@
-"""Restricted command execution using Bubblewrap.
+"""Giới hạn lệnh được thực thi lệnh bằng cách sử dụng Bubblewrap.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import tomllib
 
 
 class SandboxError(RuntimeError):
-    """Raised when the sandbox cannot be configured or started."""
+    """Được kích hoạt khi không thể cấu hình hoặc khởi chạy môi trường sandbox."""
 
 
 @dataclass(frozen=True)
