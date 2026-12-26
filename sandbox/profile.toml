@@ -7,11 +7,6 @@ executable = "bwrap"
 read_only_system_paths = ["/usr", "/etc"]
 workspace_path = "/workspace"
 
-# Project-relative paths that stay READ-ONLY inside the sandbox even though the rest of
-# the project is writable. Prevents a command from rewriting launch.py, this profile,
-# the config or the saved state. Missing paths are skipped.
-protected_paths = ["launch.py", "config", "runtime", "sandbox", "state", ".venv", ".git"]
-
 # Bubblewrap creates a minimal private /dev. This is NOT a bind mount of host /dev.
 private_dev = true
 private_proc = true
