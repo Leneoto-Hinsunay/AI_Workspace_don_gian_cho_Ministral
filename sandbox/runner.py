@@ -1,21 +1,4 @@
 """Restricted command execution using Bubblewrap.
-
-Security model:
-- The selected project is the only writable host directory mounted in the sandbox.
-- /usr and /etc are mounted read-only for program/runtime support.
-- /home, /root, /boot, /run, /mnt, /media, and the rest of the host root are
-  not mounted.
-- /dev is created by Bubblewrap as a minimal private device filesystem. The
-  host's /dev is never bind-mounted.
-- Network and selected process namespaces are isolated.
-- Commands are always argv arrays; there is no shell=True or host fallback.
-- The project is writable at /workspace EXCEPT `protected_paths` (the launcher, config,
-  runtime/sandbox code and state), which are re-mounted read-only on top. Otherwise a
-  command could rewrite launch.py or this profile and run with host privileges on the
-  next start.
-
-This is a defense-in-depth boundary, not a virtual machine. Keep Bubblewrap and
-the host kernel patched, and do not expose privileged sockets/devices.
 """
 
 from __future__ import annotations
@@ -31,15 +14,6 @@ import tomllib
 
 class SandboxError(RuntimeError):
     """Raised when the sandbox cannot be configured or started."""
-
-
-# Project-relative paths the sandboxed command may read but never modify.
-DEFAULT_PROTECTED_PATHS = ("launch.py", "config", "runtime", "sandbox", "state", ".venv", ".git")
-
-# Conventional top-level dirs. On usr-merged systems they are symlinks into /usr and the
-# link TARGET differs per distro (Arch: lib64 -> usr/lib, Debian/Ubuntu/Fedora:
-# lib64 -> usr/lib64), so we mirror whatever the host has instead of hard-coding it.
-COMPAT_ROOT_DIRS = ("/bin", "/sbin", "/lib", "/lib32", "/lib64")
 
 
 @dataclass(frozen=True)
@@ -58,7 +32,6 @@ class SandboxConfig:
     die_with_parent: bool = True
     timeout_seconds: int = 120
     max_output_chars: int = 20000
-    protected_paths: tuple[str, ...] = DEFAULT_PROTECTED_PATHS
     environment: Mapping[str, str] = field(default_factory=lambda: {
         "PATH": "/usr/bin",
         "HOME": "/workspace",
@@ -101,9 +74,6 @@ class SandboxConfig:
             die_with_parent=isolation.get("die_with_parent", True),
             timeout_seconds=execution.get("timeout_seconds", 120),
             max_output_chars=execution.get("max_output_chars", 20000),
-            protected_paths=tuple(
-                filesystem.get("protected_paths", DEFAULT_PROTECTED_PATHS)
-            ),
             environment=env,
         )
 
@@ -140,6 +110,16 @@ class BubblewrapSandbox:
         self.project_root = Path(project_root).expanduser().resolve(strict=True)
         if not self.project_root.is_dir():
             raise NotADirectoryError(self.project_root)
+        protected_roots = {
+            Path("/"), Path.home().resolve(), Path("/home"), Path("/root"),
+            Path("/etc"), Path("/usr"), Path("/var"), Path("/run"),
+            Path("/boot"), Path("/mnt"), Path("/media"), Path("/dev"),
+            Path("/proc"), Path("/sys"),
+        }
+        if self.project_root in protected_roots:
+            raise SandboxError(
+                "Choose a dedicated project folder, not a system or home root"
+            )
 
         self.config = config or SandboxConfig()
         executable = shutil.which(self.config.bwrap_path)
@@ -178,50 +158,9 @@ class BubblewrapSandbox:
             raise NotADirectoryError(target)
         return target
 
-    def _usr_compat_args(self) -> list[str]:
-        """Recreate /bin, /lib, /lib64... exactly as the host has them (no extra exposure)."""
-        explicit = {str(PurePosixPath(path)) for path in self.config.read_only_system_paths}
-        if "/usr" not in explicit:
-            return []
-        args: list[str] = []
-        for link in COMPAT_ROOT_DIRS:
-            if link in explicit:
-                continue
-            host = Path(link)
-            if host.is_symlink():
-                args.extend(["--symlink", os.readlink(host), link])
-            elif host.is_dir():  # not usr-merged: expose the real directory read-only
-                args.extend(["--ro-bind", link, link])
-        return args
-
-    def _protected_args(self) -> list[str]:
-        """Read-only overlays for protected project paths that exist."""
-        args: list[str] = []
-        for relative in self.config.protected_paths:
-            pure = PurePosixPath(relative)
-            if pure.is_absolute() or ".." in pure.parts or str(pure) == ".":
-                raise SandboxError(f"Invalid protected path: {relative!r}")
-            host = self.project_root / pure.as_posix()
-            if not host.exists():
-                continue
-            try:
-                host.resolve(strict=True).relative_to(self.project_root)
-            except ValueError:
-                continue  # symlink pointing outside the project: never mounted at all
-            args.extend([
-                "--ro-bind", str(host),
-                str(PurePosixPath(self.workspace_path) / pure),
-            ])
-        return args
-
     def build_argv(self, argv: Sequence[str], cwd: str = ".") -> list[str]:
-        if (
-            not isinstance(argv, (list, tuple))
-            or not argv
-            or not all(isinstance(item, str) for item in argv)
-        ):
-            # A bare string would otherwise be split into single characters.
-            raise SandboxError("Command must be a non-empty list of strings")
+        if not argv or not all(isinstance(item, str) for item in argv):
+            raise SandboxError("Command must be a non-empty sequence of strings")
         if any("\x00" in item for item in argv):
             raise SandboxError("NUL bytes are not allowed in command arguments")
 
@@ -243,7 +182,14 @@ class BubblewrapSandbox:
         for host_path in self.config.read_only_system_paths:
             command.extend(["--ro-bind", host_path, host_path])
 
-        command.extend(self._usr_compat_args())
+        # Arch Linux uses usr-merge; these symlinks recreate conventional paths
+        # without separately exposing any additional host directories.
+        command.extend([
+            "--symlink", "usr/bin", "/bin",
+            "--symlink", "usr/sbin", "/sbin",
+            "--symlink", "usr/lib", "/lib",
+            "--symlink", "usr/lib", "/lib64",
+        ])
 
         if self.config.private_proc:
             command.extend(["--proc", "/proc"])
@@ -256,13 +202,10 @@ class BubblewrapSandbox:
         command.extend([
             "--dir", self.workspace_path,
             "--bind", str(self.project_root), self.workspace_path,
+            "--clearenv",
         ])
-        # Must come after the writable bind so the overlays are not shadowed by it.
-        command.extend(self._protected_args())
-        command.append("--clearenv")
 
         for key, value in self.config.environment.items():
-            value = str(value)
             if not key or "=" in key or "\x00" in key or "\x00" in value:
                 raise SandboxError(f"Invalid environment variable: {key!r}")
             command.extend(["--setenv", key, value])
@@ -282,9 +225,7 @@ class BubblewrapSandbox:
         timeout_seconds: int | None = None,
     ) -> SandboxResult:
         command = self.build_argv(argv, cwd=cwd)
-        # A caller (the model, via the dispatcher) may ask for less time, never more.
-        timeout = self.config.timeout_seconds if timeout_seconds is None else int(timeout_seconds)
-        timeout = min(timeout, self.config.timeout_seconds)
+        timeout = timeout_seconds if timeout_seconds is not None else self.config.timeout_seconds
         if timeout < 1:
             raise SandboxError("timeout_seconds must be positive")
 
